@@ -1,0 +1,23 @@
+# Never push credentials to GitHub
+.env
+
+# Python cache files
+__pycache__/
+*.pyc
+*.pyo
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# Anaconda environment files
+*.egg-info/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# VS Code settings
+.vscode/data/
+*.csv
+data/
+*.csv
