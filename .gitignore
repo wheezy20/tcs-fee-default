@@ -1,3 +1,8 @@
+# Dataset — never push student data to GitHub
+data/
+*.csv
+
+
 # Never push credentials to GitHub
 .env
 
@@ -17,7 +22,4 @@ __pycache__/
 Thumbs.db
 
 # VS Code settings
-.vscode/data/
-*.csv
-data/
-*.csv
+.vscode/
