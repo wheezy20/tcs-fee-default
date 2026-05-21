@@ -65,6 +65,7 @@ page = st.sidebar.radio(
         "Prediction Model",
         "Student Risk Lookup",
     ],
+    format_func=lambda x: "Model Comparison" if x == "Prediction Model" else x,
 )
 
 st.sidebar.markdown("---")
@@ -365,43 +366,101 @@ elif page == "Default Risk Factors":
 
 
 # ════════════════════════════════════════════════════════════
-# PAGE 4 — PREDICTION MODEL
+# PAGE 4 — MODEL COMPARISON
 
 elif page == "Prediction Model":
-    st.title("🤖 Logistic Regression Model Performance")
+    st.title("🤖 Model Comparison & Evaluation")
     st.markdown(
-        "Model trained on 80% of records, evaluated on the held-out 20% test set."
+        "Four classifiers trained on the same 80/20 stratified split and evaluated "
+        "on the held-out 20% test set (n = 456). 5-fold stratified cross-validation "
+        "is reported to check for overfitting."
     )
     st.markdown("---")
 
-    with st.spinner("Training model on PostgreSQL data..."):
+    with st.spinner("Training all models on PostgreSQL data…"):
         sys.path.insert(0, "/app/src")
         sys.path.insert(0, "src")
-        from model import get_model_artifacts
+        from model import get_comparison_artifacts
 
-        artifacts = get_model_artifacts()
+        arts = get_comparison_artifacts()
 
-    auc = artifacts["auc"]
-    accuracy = artifacts["accuracy"]
-    cm = artifacts["cm"]
-    coef_df = artifacts["coef_df"]
-    y_test = artifacts["y_test"]
-    y_prob = artifacts["y_prob"]
+    comparison_df = arts["comparison_df"]
+    cv_df = arts["cv_df"]
+    roc_data = arts["roc_data"]
+    lr = arts["lr_extras"]
+    y_test_all = arts["y_test"]
 
-    precision = cm[1, 1] / (cm[1, 1] + cm[0, 1]) if (cm[1, 1] + cm[0, 1]) > 0 else 0
-    recall = cm[1, 1] / (cm[1, 1] + cm[1, 0]) if (cm[1, 1] + cm[1, 0]) > 0 else 0
-
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Accuracy", f"{accuracy * 100:.1f}%")
-    col2.metric("ROC-AUC Score", f"{auc:.4f}")
-    col3.metric("Precision (Defaulted)", f"{precision:.2f}")
-    col4.metric("Recall (Defaulted)", f"{recall:.2f}")
+    # ── Model comparison table ────────────────────────────────
+    st.subheader("Test-Set Performance — All Models")
+    st.dataframe(
+        comparison_df.style.highlight_max(
+            subset=["Accuracy", "ROC-AUC", "Precision (Default)", "Recall (Default)", "F1 (Default)"],
+            color="#d4edda",
+            axis=0,
+        ).format("{:.4f}"),
+        use_container_width=True,
+    )
 
     st.markdown("---")
 
+    # ── ROC curves overlay ────────────────────────────────────
     col1, col2 = st.columns(2)
     with col1:
-        st.subheader("Confusion Matrix")
+        st.subheader("ROC Curves — All Models")
+        MODEL_COLOURS = {
+            "Logistic Regression": "#e74c3c",
+            "Decision Tree": "#f39c12",
+            "Random Forest": "#2ecc71",
+            "Gradient Boosting": "#3498db",
+        }
+        fig = go.Figure()
+        for name, rd in roc_data.items():
+            fig.add_trace(go.Scatter(
+                x=rd["fpr"], y=rd["tpr"],
+                mode="lines",
+                name=f"{name} (AUC={rd['auc']:.3f})",
+                line=dict(color=MODEL_COLOURS[name], width=2.2),
+            ))
+        fig.add_trace(go.Scatter(
+            x=[0, 1], y=[0, 1],
+            mode="lines",
+            name="Random (AUC=0.500)",
+            line=dict(color="grey", width=1.2, dash="dash"),
+        ))
+        fig.update_layout(
+            height=420,
+            xaxis_title="False Positive Rate",
+            yaxis_title="True Positive Rate",
+            legend=dict(x=0.55, y=0.1),
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+    with col2:
+        st.subheader("5-Fold Cross-Validation Results")
+        st.markdown("Mean ± std over 5 stratified folds (full dataset). "
+                    "Small std relative to mean indicates no overfitting.")
+        st.dataframe(cv_df, use_container_width=True)
+
+        st.markdown("---")
+        st.subheader("Recall vs Precision — Default Class")
+        bar_df = comparison_df[["Recall (Default)", "Precision (Default)"]].reset_index()
+        bar_df_m = bar_df.melt(id_vars="Model", var_name="Metric", value_name="Score")
+        fig2 = px.bar(
+            bar_df_m, x="Model", y="Score", color="Metric", barmode="group",
+            color_discrete_map={"Recall (Default)": "#e74c3c", "Precision (Default)": "#3498db"},
+            text_auto=".2f",
+        )
+        fig2.update_layout(height=320, yaxis_range=[0, 1])
+        st.plotly_chart(fig2, use_container_width=True)
+
+    st.markdown("---")
+
+    # ── LR deep-dive ─────────────────────────────────────────
+    st.subheader("Logistic Regression — Detailed View")
+    tab1, tab2, tab3 = st.tabs(["Confusion Matrix", "Coefficients", "Probability Distribution"])
+
+    with tab1:
+        cm = lr["cm"]
         cm_df = pd.DataFrame(
             cm,
             index=["Actually Paid", "Actually Defaulted"],
@@ -416,79 +475,66 @@ elif page == "Prediction Model":
         fig.update_layout(height=350)
         st.plotly_chart(fig, use_container_width=True)
 
-    with col2:
-        st.subheader("ROC Curve")
-        fpr, tpr, _ = roc_curve(y_test, y_prob)
-        fig = go.Figure()
-        fig.add_trace(
-            go.Scatter(
-                x=fpr,
-                y=tpr,
-                mode="lines",
-                name=f"Logistic Regression (AUC = {auc:.3f})",
-                line=dict(color="#e74c3c", width=2.5),
-            )
+    with tab2:
+        coef_df = lr["coef_df"].copy()
+        coef_df["Color"] = coef_df["Coefficient"].apply(
+            lambda x: "#2ecc71" if x < 0 else "#e74c3c"
         )
-        fig.add_trace(
-            go.Scatter(
-                x=[0, 1],
-                y=[0, 1],
-                mode="lines",
-                name="Random (AUC = 0.500)",
-                line=dict(color="grey", width=1.5, dash="dash"),
-            )
-        )
-        fig.update_layout(
-            height=350,
-            xaxis_title="False Positive Rate",
-            yaxis_title="True Positive Rate",
-        )
-        st.plotly_chart(fig, use_container_width=True)
-
-    st.subheader("Feature Importance (Coefficients)")
-    coef_df["Color"] = coef_df["Coefficient"].apply(
-        lambda x: "#2ecc71" if x < 0 else "#e74c3c"
-    )
-    fig = go.Figure(
-        go.Bar(
+        fig = go.Figure(go.Bar(
             x=coef_df["Coefficient"],
             y=coef_df["Feature"],
             orientation="h",
             marker_color=coef_df["Color"],
             text=coef_df["Coefficient"].round(3),
             textposition="outside",
+        ))
+        fig.update_layout(
+            height=500,
+            xaxis_title="Coefficient Value",
+            title="LR Coefficients (Green = Protective, Red = Risk Factor)",
+            margin=dict(l=220),
         )
-    )
-    fig.update_layout(
-        height=500,
-        xaxis_title="Coefficient Value",
-        title="Logistic Regression Coefficients (Green = Protective, Red = Risk Factor)",
-        margin=dict(l=220),
-    )
-    st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, use_container_width=True)
 
-    st.subheader("Predicted Probability Distribution")
-    prob_df = pd.DataFrame(
-        {
-            "Probability": y_prob,
-            "Actual": y_test.map({0: "Full Paid", 1: "Defaulted"}).values,
-        }
-    )
-    fig = px.histogram(
-        prob_df,
-        x="Probability",
-        color="Actual",
-        nbins=50,
-        barmode="overlay",
-        opacity=0.7,
-        color_discrete_map={"Full Paid": "#2ecc71", "Defaulted": "#e74c3c"},
-        title="Predicted Default Probability by Actual Class",
-    )
-    fig.add_vline(
-        x=0.5, line_dash="dash", line_color="black", annotation_text="Threshold (0.5)"
-    )
-    fig.update_layout(height=380)
-    st.plotly_chart(fig, use_container_width=True)
+    with tab3:
+        prob_df = pd.DataFrame({
+            "Probability": lr["y_prob"],
+            "Actual": y_test_all.map({0: "Full Paid", 1: "Defaulted"}).values,
+        })
+        fig = px.histogram(
+            prob_df, x="Probability", color="Actual",
+            nbins=50, barmode="overlay", opacity=0.7,
+            color_discrete_map={"Full Paid": "#2ecc71", "Defaulted": "#e74c3c"},
+            title="Predicted Default Probability by Actual Class",
+        )
+        fig.add_vline(x=0.5, line_dash="dash", line_color="black",
+                      annotation_text="Threshold (0.5)")
+        fig.update_layout(height=380)
+        st.plotly_chart(fig, use_container_width=True)
+
+    st.markdown("---")
+
+    # ── Tree model feature importance ─────────────────────────
+    if "feature_importance" in lr:
+        st.subheader("Feature Importance — Tree Models")
+        fi_tabs = st.tabs(list(lr["feature_importance"].keys()))
+        for tab, (model_name, fi_df) in zip(fi_tabs, lr["feature_importance"].items()):
+            with tab:
+                fig = go.Figure(go.Bar(
+                    x=fi_df["Importance"],
+                    y=fi_df["Feature"],
+                    orientation="h",
+                    marker_color="#3498db",
+                    text=fi_df["Importance"].round(4),
+                    textposition="outside",
+                ))
+                fig.update_layout(
+                    height=480,
+                    xaxis_title="Feature Importance (Gini)",
+                    title=f"{model_name} — Feature Importance",
+                    margin=dict(l=220),
+                )
+                st.plotly_chart(fig, use_container_width=True)
 
 
 # ════════════════════════════════════════════════════════════
